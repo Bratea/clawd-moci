@@ -3,6 +3,8 @@
   <img src="pics/clawd_mochi_banner.png" alt="Clawd Mochi Logo" width="700"/>
 </p>
 
+> 🔗 原项目地址：[https://github.com/yousifamanuel/clawd-mochi](https://github.com/yousifamanuel/clawd-mochi)
+
 # Clawd Mochi 🦀🤖
 
 一个实体桌面伴侣，灵感来自 **Clawd** —— Anthropic 旗下 Claude Code 的像素螃蟹吉祥物。ESP32-C3 驱动 1.54 英寸彩色 TFT 显示屏，并通过内置 WiFi 热点提供手机网页控制器 —— 无需 App，无需联网，无需云服务。
