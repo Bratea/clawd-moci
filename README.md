@@ -27,8 +27,11 @@ A physical desk companion inspired by **Clawd** — the pixel-crab mascot of Cla
 
 Clawd Mochi sits on your desk and shows animated expressions on a small color display. You control it from any phone or browser by connecting to its built-in WiFi hotspot:
 
-- **Normal eyes** — pixel-art square eyes with wiggle and blink animations
-- **Squish eyes** — `> <` happy squint with open/close animation
+- **Cute face** — square eyes with smooth blink animation, tear drops, and sad mouth
+- **Happy face** — upward arc eyes with smile
+- **Sad face** — downward arc eyes with tears and sad mouth
+- **Surprised face** — round eyes with O-shaped mouth
+- **Normal face** — square eyes with line mouth
 - **Claude Code** — displays "Claude Code" with an interactive terminal
 - **Canvas** — draw anything on the display from your phone in real time
 
@@ -129,8 +132,11 @@ You should see the web controller:
 
 | Button / control   | What it does                                    |
 | ------------------ | ----------------------------------------------- |
-| Normal eyes        | Plays wiggle + blink animation                  |
-| Squish eyes        | Plays open/close animation                      |
+| Cute face          | Shows cute face with blink animation            |
+| Happy face         | Shows happy face with smile                     |
+| Sad face           | Shows sad face with tears                       |
+| Surprised face     | Shows surprised face with O mouth               |
+| Normal face        | Shows normal face with line mouth               |
 | Claude Code        | Shows code display, opens terminal              |
 | Canvas             | Enter drawing mode — draw on display from phone |
 | Speed slider       | Controls animation speed (slow / normal / fast) |

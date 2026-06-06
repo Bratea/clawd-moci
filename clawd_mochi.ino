@@ -22,6 +22,10 @@
 #include <math.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <time.h>
+
+// ── Custom Image Data ───────────────────────────────────────
+#include "image_data.h"
 
 // ── Pins ──────────────────────────────────────────────────────
 #define TFT_CS  4
@@ -34,6 +38,11 @@ Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 // ── WiFi ──────────────────────────────────────────────────────
 const char* AP_SSID = "ClaWD-Mochi";
 const char* AP_PASS = "clawd1234";
+
+// Home WiFi for NTP sync (connects in background)
+const char* STA_SSID = "USER_8964A0";
+const char* STA_PASS = "18434399";
+bool ntpSynced = false;
 WebServer server(80);
 
 // ── Display ───────────────────────────────────────────────────
@@ -57,6 +66,12 @@ uint16_t C_ORANGE, C_DARKBG, C_MUTED, C_GREEN;
 #define VIEW_EYES_SQUISH 1
 #define VIEW_CODE        2
 #define VIEW_DRAW        3
+#define VIEW_TIME        4
+#define VIEW_TEMP        5
+#define VIEW_COUNTDOWN   6
+#define VIEW_TEXT         7
+#define VIEW_ANGRY_FU     8
+#define VIEW_IMAGE        9
 
 uint8_t  currentView  = VIEW_EYES_NORMAL;
 bool     busy         = false;
@@ -65,6 +80,31 @@ uint8_t  animSpeed    = 1;   // 1=slow(default) 2=normal 3=fast
 
 uint16_t animBgColor  = 0;   // background for eye/logo animations
 uint16_t drawBgColor  = 0;   // background for canvas
+
+// ── Time ──────────────────────────────────────────────────────
+uint8_t  timeH = 12, timeM = 0, timeS = 0;
+unsigned long lastTimeUpdate = 0;
+bool     timeEnabled = false;
+
+// ── Auto Animation ────────────────────────────────────────────
+unsigned long lastBlink = 0;
+unsigned long lastLookAround = 0;
+int16_t currentEyeOffset = 0;
+bool autoShowingClock = false;  // true when clock shown by auto-cycle
+
+// ── Countdown Timer ───────────────────────────────────────────
+bool     countdownActive = false;
+uint32_t countdownTotal = 0;    // total seconds
+uint32_t countdownLeft = 0;     // seconds remaining
+unsigned long lastCountdownTick = 0;
+
+// ── Custom Text ───────────────────────────────────────────────
+String customText = "";
+bool showCustomText = false;
+
+// ── Temperature ───────────────────────────────────────────────
+float currentTemp = 0;
+unsigned long lastTempRead = 0;
 
 // ── Terminal ──────────────────────────────────────────────────
 #define TERM_COLS      15
@@ -260,6 +300,38 @@ void drawNormalEyes(int16_t ox = 0, bool blink = false) {
   }
 }
 
+
+// ── Blink Animation ──────────────────────────────────────────
+// Simple 6-step blink: open -> half -> closed -> half -> open
+// Each step 50ms, total ~250ms per blink
+
+void drawEyesPartial(int16_t ox, int16_t height) {
+  const int16_t lx = eyeLX(ox), rx = eyeRX(ox), ey = eyeY();
+  const int16_t yOff = (EYE_H - height) / 2;
+  // Only clear above and below the eye area to avoid full-screen flicker
+  tft.fillRect(lx, ey, EYE_W, yOff, animBgColor);           // top gap
+  tft.fillRect(lx, ey + yOff + height, EYE_W, EYE_H - yOff - height, animBgColor); // bottom gap
+  tft.fillRect(rx, ey, EYE_W, yOff, animBgColor);
+  tft.fillRect(rx, ey + yOff + height, EYE_W, EYE_H - yOff - height, animBgColor);
+  // Draw the eye
+  tft.fillRect(lx, ey + yOff, EYE_W, height, C_BLACK);
+  tft.fillRect(rx, ey + yOff, EYE_W, height, C_BLACK);
+}
+
+void animBlink() {
+  int16_t ox = currentEyeOffset;
+  // Closing: full -> 3/4 -> 1/2 -> 1/4 -> closed
+  drawEyesPartial(ox, EYE_H * 3 / 4);  delay(50);
+  drawEyesPartial(ox, EYE_H / 2);      delay(50);
+  drawEyesPartial(ox, EYE_H / 4);      delay(50);
+  drawEyesPartial(ox, 4);              delay(80);
+  // Opening: closed -> 1/4 -> 1/2 -> 3/4 -> full
+  drawEyesPartial(ox, EYE_H / 4);      delay(60);
+  drawEyesPartial(ox, EYE_H / 2);      delay(60);
+  drawEyesPartial(ox, EYE_H * 3 / 4);  delay(60);
+  drawNormalEyes(ox, false);
+}
+
 void drawChevron(int16_t cx, int16_t cy, int16_t arm, int16_t reach,
                  uint8_t thk, bool rightFacing, uint16_t col) {
   for (int8_t t = -(int8_t)thk; t <= (int8_t)thk; t++) {
@@ -299,6 +371,529 @@ void drawCodeView() {
   tft.setTextColor(C_WHITE);  tft.setTextSize(4);
   tft.setCursor((DISP_W - 96) / 2,  DISP_H / 2 + 8);  tft.print("Code");
   tft.fillRect((DISP_W - 96) / 2, DISP_H / 2 + 52, 96, 3, C_ORANGE);
+}
+
+
+
+// ── Additional Expressions ──────────────────────────────────────
+void drawHappyEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  const int16_t cy = eyeCY();
+  // Happy eyes - thick upward arcs
+  for (int t = -3; t <= 3; t++) {
+    for (int i = 0; i < EYE_W; i++) {
+      int y = cy - 15 + t + (i - EYE_W/2) * (i - EYE_W/2) / 15;
+      tft.drawPixel(lx + i, y, C_BLACK);
+      tft.drawPixel(rx + i, y, C_BLACK);
+    }
+  }
+}
+
+void drawSadEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), cy = eyeCY();
+  // Sad eyes - thick downward arcs
+  for (int t = -3; t <= 3; t++) {
+    for (int i = 0; i < EYE_W; i++) {
+      int y = cy + 15 + t - (i - EYE_W/2) * (i - EYE_W/2) / 15;
+      tft.drawPixel(lx + i, y, C_BLACK);
+      tft.drawPixel(rx + i, y, C_BLACK);
+    }
+  }
+}
+
+void drawSurprisedEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Big round eyes - same size as normal eyes
+  int16_t cx = lx + EYE_W / 2;
+  int16_t cy = ey + EYE_H / 2;
+  tft.fillCircle(cx, cy, EYE_H / 2, C_BLACK);
+  cx = rx + EYE_W / 2;
+  tft.fillCircle(cx, cy, EYE_H / 2, C_BLACK);
+}
+
+void drawSleepyEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Half-closed eyes - thin horizontal bars
+  tft.fillRect(lx, ey + EYE_H / 2 - 6, EYE_W, 12, C_BLACK);
+  tft.fillRect(rx, ey + EYE_H / 2 - 6, EYE_W, 12, C_BLACK);
+}
+
+void drawWinkEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Left eye open, right eye winking
+  tft.fillRect(lx, ey, EYE_W, EYE_H, C_BLACK);
+  tft.fillRect(rx, ey + EYE_H / 2 - 3, EYE_W, 6, C_BLACK);
+}
+
+void drawAngryEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Angry eyes - slanted thick bars
+  tft.fillRect(lx + 8, ey, EYE_W - 8, EYE_H, C_BLACK);
+  tft.fillRect(rx, ey, EYE_W - 8, EYE_H, C_BLACK);
+  // Thick eyebrow lines - left \, right /
+  for (int t = -2; t <= 2; t++) {
+    tft.drawLine(lx - 5, ey - 15 + t, lx + EYE_W + 5, ey - 8 + t, C_BLACK);
+    tft.drawLine(rx - 5, ey - 8 + t, rx + EYE_W + 5, ey - 15 + t, C_BLACK);
+  }
+}
+
+
+
+
+void drawGreetEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Greeting eyes - one eye slightly closed (wink-like)
+  tft.fillRect(lx, ey, EYE_W, EYE_H, C_BLACK);
+  tft.fillRect(rx, ey + EYE_H / 4, EYE_W, EYE_H / 2, C_BLACK);
+}
+
+void drawFlirtEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Flirt eyes - one eye bigger, one smaller
+  tft.fillRect(lx, ey, EYE_W, EYE_H, C_BLACK);
+  tft.fillRect(rx + 5, ey + 5, EYE_W - 10, EYE_H - 10, C_BLACK);
+}
+
+void drawLoveEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t cx = DISP_W / 2;
+  const int16_t cy = eyeCY();
+  // Heart shape using circles and triangle
+  tft.fillCircle(cx - 15, cy - 10, 15, C_BLACK);
+  tft.fillCircle(cx + 15, cy - 10, 15, C_BLACK);
+  tft.fillTriangle(cx - 30, cy, cx + 30, cy, cx, cy + 25, C_BLACK);
+}
+
+void drawMissEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), cy = eyeCY();
+  // Miss eyes - looking up with dots
+  tft.fillCircle(lx + EYE_W / 2, cy - 8, 8, C_BLACK);
+  tft.fillCircle(rx + EYE_W / 2, cy - 8, 8, C_BLACK);
+  // Tear drops
+  tft.fillCircle(lx + EYE_W / 2 + 5, cy + 10, 3, C_BLACK);
+  tft.fillCircle(rx + EYE_W / 2 - 5, cy + 10, 3, C_BLACK);
+}
+
+void drawWorkingEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  // Working eyes - focused, slightly squinted
+  tft.fillRect(lx + 5, ey + 5, EYE_W - 10, EYE_H - 10, C_BLACK);
+  tft.fillRect(rx + 5, ey + 5, EYE_W - 10, EYE_H - 10, C_BLACK);
+  // Eyebrows (focused look)
+  for (int t = -2; t <= 2; t++) {
+    tft.drawLine(lx, ey - 5 + t, lx + EYE_W, ey - 8 + t, C_BLACK);
+    tft.drawLine(rx, ey - 8 + t, rx + EYE_W, ey - 5 + t, C_BLACK);
+  }
+}
+
+void drawCuteEyes() {
+  // Draw full cute face once
+  tft.fillScreen(animBgColor);
+  const int16_t cy = eyeCY();
+  
+  int16_t eyeGap = 60;
+  int16_t sqW = 35;
+  int16_t sqH = 50;
+  int16_t leftX = DISP_W/2 - eyeGap/2 - sqW;
+  int16_t rightX = DISP_W/2 + eyeGap/2;
+  
+  // Both eyes
+  tft.fillRect(leftX, cy - sqH/2, sqW, sqH, C_BLACK);
+  tft.fillRect(rightX, cy - sqH/2, sqW, sqH, C_BLACK);
+  
+  // Tear drops - small drops under each eye
+  int16_t tearY = cy + sqH/2 + 8;
+  // Left eye tear (inner side)
+  tft.fillCircle(leftX + sqW/2 - 5, tearY, 4, C_WHITE);
+  tft.fillCircle(leftX + sqW/2 - 5, tearY + 8, 3, C_WHITE);
+  // Right eye tear (inner side)
+  tft.fillCircle(rightX + sqW/2 + 5, tearY, 4, C_WHITE);
+  tft.fillCircle(rightX + sqW/2 + 5, tearY + 8, 3, C_WHITE);
+  
+  // Sad mouth (downward arc)
+  int16_t mouthY = cy + 80;
+  int16_t mouthCX = DISP_W / 2;
+  int16_t mouthW = 55;
+  for (int t = -5; t <= 5; t++) {
+    for (int i = 0; i <= mouthW; i++) {
+      int y = mouthY + t + (i - mouthW/2) * (i - mouthW/2) / 25;  // downward
+      tft.drawPixel(mouthCX - mouthW/2 + i, y, C_BLACK);
+    }
+  }
+}
+
+// Happy face with smile
+void drawHappyFace() {
+  tft.fillScreen(animBgColor);
+  const int16_t cy = eyeCY();
+  
+  int16_t eyeGap = 60;
+  int16_t sqW = 35;
+  int16_t sqH = 50;
+  int16_t leftX = DISP_W/2 - eyeGap/2 - sqW;
+  int16_t rightX = DISP_W/2 + eyeGap/2;
+  
+  // Happy eyes (upward arcs)
+  for (int t = -4; t <= 4; t++) {
+    for (int i = 0; i < sqW; i++) {
+      int y = cy - 25 + t + (i - sqW/2) * (i - sqW/2) / 8;
+      tft.drawPixel(leftX + i, y, C_BLACK);
+      tft.drawPixel(rightX + i, y, C_BLACK);
+    }
+  }
+  
+  // Smile
+  int16_t mouthY = cy + 80;
+  int16_t mouthCX = DISP_W / 2;
+  int16_t mouthW = 55;
+  for (int t = -5; t <= 5; t++) {
+    for (int i = 0; i <= mouthW; i++) {
+      int y = mouthY + t - (i - mouthW/2) * (i - mouthW/2) / 25;
+      tft.drawPixel(mouthCX - mouthW/2 + i, y, C_BLACK);
+    }
+  }
+}
+
+// Sad face with tears
+void drawSadFace() {
+  tft.fillScreen(animBgColor);
+  const int16_t cy = eyeCY();
+  
+  int16_t eyeGap = 60;
+  int16_t sqW = 35;
+  int16_t sqH = 50;
+  int16_t leftX = DISP_W/2 - eyeGap/2 - sqW;
+  int16_t rightX = DISP_W/2 + eyeGap/2;
+  
+  // Sad eyes (downward arcs)
+  for (int t = -4; t <= 4; t++) {
+    for (int i = 0; i < sqW; i++) {
+      int y = cy + 25 + t - (i - sqW/2) * (i - sqW/2) / 8;
+      tft.drawPixel(leftX + i, y, C_BLACK);
+      tft.drawPixel(rightX + i, y, C_BLACK);
+    }
+  }
+  
+  // Tears
+  int16_t tearY = cy + sqH/2 + 8;
+  tft.fillCircle(leftX + sqW/2, tearY, 4, C_WHITE);
+  tft.fillCircle(leftX + sqW/2, tearY + 8, 3, C_WHITE);
+  tft.fillCircle(rightX + sqW/2, tearY, 4, C_WHITE);
+  tft.fillCircle(rightX + sqW/2, tearY + 8, 3, C_WHITE);
+  
+  // Sad mouth (downward)
+  int16_t mouthY = cy + 80;
+  int16_t mouthCX = DISP_W / 2;
+  int16_t mouthW = 55;
+  for (int t = -5; t <= 5; t++) {
+    for (int i = 0; i <= mouthW; i++) {
+      int y = mouthY + t + (i - mouthW/2) * (i - mouthW/2) / 25;
+      tft.drawPixel(mouthCX - mouthW/2 + i, y, C_BLACK);
+    }
+  }
+}
+
+// Surprised face with O mouth
+void drawSurprisedFace() {
+  tft.fillScreen(animBgColor);
+  const int16_t cy = eyeCY();
+  
+  int16_t eyeGap = 60;
+  int16_t sqW = 35;
+  int16_t sqH = 50;
+  int16_t leftX = DISP_W/2 - eyeGap/2 - sqW;
+  int16_t rightX = DISP_W/2 + eyeGap/2;
+  
+  // Big round eyes
+  tft.fillCircle(leftX + sqW/2, cy, sqH/2, C_BLACK);
+  tft.fillCircle(rightX + sqW/2, cy, sqH/2, C_BLACK);
+  
+  // O mouth
+  tft.fillCircle(DISP_W/2, cy + 80, 15, C_BLACK);
+}
+
+// Normal face
+void drawNormalFace() {
+  tft.fillScreen(animBgColor);
+  const int16_t cy = eyeCY();
+  
+  int16_t eyeGap = 60;
+  int16_t sqW = 35;
+  int16_t sqH = 50;
+  int16_t leftX = DISP_W/2 - eyeGap/2 - sqW;
+  int16_t rightX = DISP_W/2 + eyeGap/2;
+  
+  // Normal eyes
+  tft.fillRect(leftX, cy - sqH/2, sqW, sqH, C_BLACK);
+  tft.fillRect(rightX, cy - sqH/2, sqW, sqH, C_BLACK);
+  
+  // Simple line mouth
+  int16_t mouthY = cy + 80;
+  tft.fillRect(DISP_W/2 - 25, mouthY, 50, 4, C_BLACK);
+}
+
+// Animated version with wink (smooth blink)
+void drawCuteEyesAnimated(uint8_t blinkPhase) {
+  const int16_t cy = eyeCY();
+  
+  // Eyes closer together, taller
+  int16_t eyeGap = 60;
+  int16_t sqW = 35;
+  int16_t sqH = 50;
+  int16_t leftX = DISP_W/2 - eyeGap/2 - sqW;
+  int16_t rightX = DISP_W/2 + eyeGap/2;
+  
+  // Only clear eye rectangles, not tear area
+  tft.fillRect(leftX, cy - sqH/2, sqW, sqH + 2, animBgColor);
+  tft.fillRect(rightX, cy - sqH/2, sqW, sqH + 2, animBgColor);
+  
+  // Both eyes blink together
+  int16_t currentH;
+  int16_t yOffset;
+  switch (blinkPhase) {
+    case 0: currentH = sqH; yOffset = 0; break;
+    case 1: currentH = sqH/2; yOffset = sqH/4; break;
+    case 2: currentH = 6; yOffset = sqH/2 - 3; break;
+    case 3: currentH = sqH/2; yOffset = sqH/4; break;
+    default: currentH = sqH; yOffset = 0; break;
+  }
+  
+  // Draw both eyes
+  tft.fillRect(leftX, cy - sqH/2 + yOffset, sqW, currentH, C_BLACK);
+  tft.fillRect(rightX, cy - sqH/2 + yOffset, sqW, currentH, C_BLACK);
+}
+
+void drawSleepEyes() {
+  tft.fillScreen(animBgColor);
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), cy = eyeCY();
+  // Sleep eyes - closed with ZZZ
+  tft.fillRect(lx, cy - 3, EYE_W, 6, C_BLACK);
+  tft.fillRect(rx, cy - 3, EYE_W, 6, C_BLACK);
+  // ZZZ text
+  tft.setTextSize(2);
+  tft.setTextColor(C_BLACK);
+  tft.setCursor(rx + EYE_W + 5, cy - 15);
+  tft.print("Z");
+  tft.setCursor(rx + EYE_W + 15, cy - 25);
+  tft.print("Z");
+  tft.setCursor(rx + EYE_W + 25, cy - 35);
+  tft.print("Z");
+}
+
+void drawAngryFU() {
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  
+  // Red background
+  tft.fillScreen(ST77XX_RED);
+  
+  // Angry eyes - black on red
+  tft.fillRect(lx + 8, ey, EYE_W - 8, EYE_H, C_BLACK);
+  tft.fillRect(rx, ey, EYE_W - 8, EYE_H, C_BLACK);
+  // Thick eyebrow lines - left \, right /
+  for (int t = -2; t <= 2; t++) {
+    tft.drawLine(lx - 5, ey - 15 + t, lx + EYE_W + 5, ey - 8 + t, C_BLACK);
+    tft.drawLine(rx - 5, ey - 8 + t, rx + EYE_W + 5, ey - 15 + t, C_BLACK);
+  }
+  
+  // Draw text smaller - size 3 to fit one line
+  tft.setTextSize(3);
+  tft.setTextColor(C_BLACK);
+  tft.setCursor(48, DISP_H / 2 + 45);
+  tft.print("f**k you");
+}
+
+void drawAngryFUAt(int16_t offset) {
+  tft.fillScreen(ST77XX_RED);
+  const int16_t lx = eyeLX(offset), rx = eyeRX(offset), ey = eyeY();
+  tft.fillRect(lx + 8, ey, EYE_W - 8, EYE_H, C_BLACK);
+  tft.fillRect(rx, ey, EYE_W - 8, EYE_H, C_BLACK);
+  for (int t = -2; t <= 2; t++) {
+    tft.drawLine(lx - 5, ey - 15 + t, lx + EYE_W + 5, ey - 8 + t, C_BLACK);
+    tft.drawLine(rx - 5, ey - 8 + t, rx + EYE_W + 5, ey - 15 + t, C_BLACK);
+  }
+  tft.setTextSize(3);
+  tft.setTextColor(C_BLACK);
+  tft.setCursor(48, DISP_H / 2 + 45);
+  tft.print("f**k you");
+}
+
+void animAngryFU() {
+  // Shake left-right-left, then hold
+  drawAngryFUAt(0);   delay(250);
+  drawAngryFUAt(-12); delay(200);
+  drawAngryFUAt(12);  delay(200);
+  drawAngryFUAt(-8);  delay(180);
+  drawAngryFUAt(8);   delay(180);
+  drawAngryFUAt(-4);  delay(150);
+  drawAngryFUAt(4);   delay(150);
+  drawAngryFUAt(0);   // settle
+}
+
+
+// ── Temperature View ───────────────────────────────────────────
+void drawTempView() {
+  tft.fillScreen(C_BLACK);
+  
+  // Read temperature from internal sensor
+  #ifdef CONFIG_IDF_TARGET_ESP32C3
+    currentTemp = temperatureRead();
+  #endif
+  
+  // Draw temperature icon
+  tft.setTextSize(2);
+  tft.setTextColor(C_ORANGE);
+  tft.setCursor(DISP_W / 2 - 40, 30);
+  tft.print("TEMP");
+  
+  // Draw temperature value
+  char buf[10];
+  sprintf(buf, "%.1f°C", currentTemp);
+  tft.setTextSize(5);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(DISP_W / 2 - 80, DISP_H / 2 - 20);
+  tft.print(buf);
+  
+  // Draw decorative line
+  tft.fillRect(20, DISP_H / 2 + 30, DISP_W - 40, 2, C_ORANGE);
+  
+  // Draw label
+  tft.setTextSize(1);
+  tft.setTextColor(C_MUTED);
+  tft.setCursor(DISP_W / 2 - 40, DISP_H - 30);
+  tft.print("ESP32-C3 Internal");
+}
+
+// ── Image View ────────────────────────────────────────────────
+void drawImageView() {
+  tft.drawRGBBitmap(0, 0, (uint16_t*)IMG_DATA, IMG_W, IMG_H);
+}
+
+// ── Countdown View ─────────────────────────────────────────────
+void drawCountdownView() {
+  tft.fillScreen(C_BLACK);
+  
+  // Draw title
+  tft.setTextSize(2);
+  tft.setTextColor(C_ORANGE);
+  tft.setCursor(DISP_W / 2 - 50, 20);
+  tft.print("TIMER");
+  
+  // Draw countdown time
+  uint32_t mins = countdownLeft / 60;
+  uint32_t secs = countdownLeft % 60;
+  char buf[10];
+  sprintf(buf, "%02d:%02d", mins, secs);
+  tft.setTextSize(6);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(30, DISP_H / 2 - 30);
+  tft.print(buf);
+  
+  // Draw progress bar
+  if (countdownTotal > 0) {
+    int barWidth = (DISP_W - 40) * countdownLeft / countdownTotal;
+    tft.fillRect(20, DISP_H / 2 + 40, DISP_W - 40, 10, C_DARKBG);
+    tft.fillRect(20, DISP_H / 2 + 40, barWidth, 10, C_ORANGE);
+  }
+  
+  // Draw decorative lines
+  tft.fillRect(20, DISP_H / 2 - 45, DISP_W - 40, 2, C_ORANGE);
+  tft.fillRect(20, DISP_H / 2 + 55, DISP_W - 40, 2, C_ORANGE);
+  
+  // Status text
+  tft.setTextSize(1);
+  tft.setTextColor(C_MUTED);
+  tft.setCursor(DISP_W / 2 - 30, DISP_H - 20);
+  tft.print(countdownActive ? "RUNNING" : "PAUSED");
+}
+
+// ── Custom Text View ───────────────────────────────────────────
+void drawTextView() {
+  tft.fillScreen(C_BLACK);
+  
+  if (customText.length() == 0) {
+    tft.setTextSize(2);
+    tft.setTextColor(C_MUTED);
+    tft.setCursor(20, DISP_H / 2 - 10);
+    tft.print("No Text Set");
+    return;
+  }
+  
+  // Calculate text size to fit
+  int textLen = customText.length();
+  int textSize = 4;
+  if (textLen > 12) textSize = 3;
+  if (textLen > 20) textSize = 2;
+  if (textLen > 40) textSize = 1;
+  
+  tft.setTextSize(textSize);
+  tft.setTextColor(C_ORANGE);
+  
+  // Word wrap
+  int charsPerLine = 240 / (6 * textSize);
+  int y = 20;
+  int start = 0;
+  
+  while (start < textLen && y < 220) {
+    int end = start + charsPerLine;
+    if (end > textLen) end = textLen;
+    
+    // Find last space in line
+    int lastSpace = customText.lastIndexOf(' ', end - 1);
+    if (lastSpace > start) end = lastSpace + 1;
+    
+    String line = customText.substring(start, end);
+    tft.setCursor(10, y);
+    tft.print(line);
+    
+    y += 8 * textSize + 4;
+    start = end;
+  }
+}
+
+void drawTimeView() {
+  tft.fillScreen(C_BLACK);
+  
+  // Draw time in large digits (centered)
+  char buf[6];
+  sprintf(buf, "%02d:%02d", timeH, timeM);
+  tft.setTextSize(6);
+  tft.setTextColor(C_ORANGE);
+  tft.setCursor(30, DISP_H / 2 - 30);
+  tft.print(buf);
+  
+  // Draw seconds in bottom-right corner
+  char secBuf[4];
+  sprintf(secBuf, "%02d", timeS);
+  tft.setTextSize(3);
+  tft.setTextColor(C_MUTED);
+  tft.setCursor(DISP_W - 55, DISP_H - 35);
+  tft.print(secBuf);
+  
+  // Decorative lines
+  tft.fillRect(20, DISP_H / 2 - 45, DISP_W - 40, 2, C_ORANGE);
+  tft.fillRect(20, DISP_H / 2 + 40, DISP_W - 40, 2, C_ORANGE);
+  
+  // Label
+  tft.setTextSize(3);
+  tft.setTextColor(C_MUTED);
+  tft.setCursor(DISP_W / 2 - 50, 15);
+  tft.print("CLOCK");
+  
+  // Happy face in bottom-left corner
+  tft.setTextSize(2);
+  tft.setTextColor(C_ORANGE);
+  tft.setCursor(10, DISP_H - 30);
+  tft.print("^_^");
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -450,16 +1045,25 @@ void animLogoReveal() {
   busy = false;
 }
 
+// ── Temperature Reading ─────────────────────────────────────────
+float readTemperature() {
+  #ifdef CONFIG_IDF_TARGET_ESP32C3
+    return temperatureRead();
+  #else
+    return 0.0;
+  #endif
+}
+
 // ═════════════════════════════════════════════════════════════
 //  WEB PAGE
 // ═════════════════════════════════════════════════════════════
 const char INDEX_HTML[] PROGMEM = R"rawhtml(
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>Clawd Mochi</title>
+<title>Clawd Mochi 控制器</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 body{background:#1c1c20;font-family:'Courier New',monospace;color:#e8e4dc;
@@ -507,6 +1111,7 @@ body{background:#1c1c20;font-family:'Courier New',monospace;color:#e8e4dc;
 .vbtn[data-v="1"].active{border-color:#c96a3e;background:#201408}
 .vbtn[data-v="2"].active{border-color:#4a8acd;background:#0c1628}
 .vbtn[data-v="3"].active{border-color:#38343a;background:#201c18}
+.vbtn[data-v="4"].active{border-color:#c96a3e;background:#201408}
 
 /* Speed slider */
 .speed-row{width:100%;max-width:390px;display:flex;align-items:center;gap:10px}
@@ -556,47 +1161,106 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
   font-size:12px;color:#d8d4cc;padding:7px 16px;opacity:0;
   transition:opacity .18s;pointer-events:none;white-space:nowrap;z-index:99}
 .toast.show{opacity:1}
+
+/* Tools section */
+.vgrid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;width:100%;max-width:390px}
 </style>
 </head>
 <body>
 
 <div class="hdr">
   <span class="mascot">&#x2590;&#x259B;&#x2588;&#x2588;&#x2588;&#x259C;&#x258C;<br>&#x259C;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x259B;<br>&#x2598;&#x2598;&nbsp;&#x259D;&#x259D;</span>
-  <div class="sitename">CLAWD &middot; MOCHI &middot; CONTROLLER</div>
+  <div class="sitename">CLAWD CLAWD &middot; MOCHI &middot; CONTROLLERmiddot; MOCHI CLAWD &middot; MOCHI &middot; CONTROLLERmiddot; 控制器</div>
 </div>
 
 <div class="busy" id="busy"><div class="busy-i"></div></div>
 
-<div class="sec">// controls</div>
+<div class="sec">// 控制</div>
 <div class="ctrl">
-  <button class="cbtn on" id="blBtn" onclick="toggleBL()">&#9728; display on</button>
+  <button class="cbtn on" id="blBtn" onclick="toggleBL()">&#9728; display on#9728; 屏幕开</button>
 </div>
 
-<div class="sec">// views</div>
+<div class="sec">// 视图</div>
 <div class="vgrid">
   <button class="vbtn active" data-v="0" onclick="setView(0)">
     <span class="ic">&#9632; &#9632;</span>
-    <span class="nm">Normal eyes</span>
-    <span class="ht">wiggle + blink</span>
+    <span class="nm">普通眼睛</span>
+    <span class="ht">摇摆 + 眨眼</span>
   </button>
   <button class="vbtn" data-v="1" onclick="setView(1)">
     <span class="ic">&gt; &lt;</span>
-    <span class="nm">Squish eyes</span>
-    <span class="ht">open / close</span>
+    <span class="nm">挤压眼睛</span>
+    <span class="ht">睁开 / 闭上</span>
   </button>
   <button class="vbtn" data-v="2" onclick="setView(2)">
     <span class="ic">{ }</span>
-    <span class="nm">Claude Code</span>
-    <span class="ht">opens terminal</span>
+    <span class="nm">Claude 代码</span>
+    <span class="ht">打开终端</span>
   </button>
   <button class="vbtn" data-v="3" onclick="toggleCanvas()">
     <span class="ic">&#11035;</span>
-    <span class="nm">Canvas</span>
-    <span class="ht">draw on display</span>
+    <span class="nm">画布</span>
+    <span class="ht">在屏幕上画</span>
+  </button>
+  <button class="vbtn" data-v="4" onclick="setView(4)">
+    <span class="ic">&#128336;</span>
+    <span class="nm">时钟</span>
+    <span class="ht">显示时间</span>
   </button>
 </div>
 
-<div class="sec">// speed</div>
+<div class="sec">// 工具</div>
+<div class="vgrid" style="grid-template-columns:1fr 1fr">
+  <button class="vbtn" onclick="showTemp()">
+    <span class="ic">&#127777;</span>
+    <span class="nm">温度</span>
+    <span class="ht">芯片温度</span>
+  </button>
+  <button class="vbtn" onclick="showCountdown()">
+    <span class="ic">&#9202;</span>
+    <span class="nm">倒计时</span>
+    <span class="ht">设置时间</span>
+  </button>
+  <button class="vbtn" onclick="showText()">
+    <span class="ic">&#128221;</span>
+    <span class="nm">文字</span>
+    <span class="ht">自定义</span>
+  </button>
+</div>
+
+<button class="vbtn" onclick="showAngryFU()" style="width:100%;max-width:390px;margin-top:8px">
+  <span class="ic">&#128545;</span>
+  <span class="nm">暴怒</span>
+  <span class="ht">生气表情 + 文字</span>
+</button>
+
+<button class="vbtn" onclick="showImage()" style="width:100%;max-width:390px;margin-top:8px">
+  <span class="ic">&#128247;</span>
+  <span class="nm">图片</span>
+  <span class="ht">显示自定义图片</span>
+</button>
+
+<div class="sec">// 倒计时设置</div>
+<div class="ctrl" style="gap:6px;display:none" id="countdownCtrl">
+  <input type="number" id="cdMin" min="0" max="99" value="5" placeholder="分钟" style="flex:1;background:#252428;border:1.5px solid #38343a;border-radius:10px;color:#e8e4dc;font-family:monospace;font-size:14px;padding:10px;text-align:center">
+  <input type="number" id="cdSec" min="0" max="59" value="0" placeholder="秒" style="flex:1;background:#252428;border:1.5px solid #38343a;border-radius:10px;color:#e8e4dc;font-family:monospace;font-size:14px;padding:10px;text-align:center">
+  <button class="cbtn" onclick="startCountdown()" style="flex:0.6">开始</button>
+</div>
+
+<div class="ctrl" style="gap:6px" id="countdownActions" style="display:none">
+  <button class="cbtn" onclick="pauseCountdown()" style="flex:1">暂停</button>
+  <button class="cbtn" onclick="resumeCountdown()" style="flex:1">继续</button>
+  <button class="cbtn" onclick="stopCountdown()" style="flex:1">停止</button>
+</div>
+
+<div class="sec">// 自定义文字</div>
+<div class="ctrl" style="gap:6px">
+  <input type="text" id="txtIn" placeholder="输入文字..." style="flex:1;background:#252428;border:1.5px solid #38343a;border-radius:10px;color:#e8e4dc;font-family:monospace;font-size:14px;padding:10px">
+  <button class="cbtn" onclick="sendText()" style="flex:0.6">显示</button>
+  <button class="cbtn" onclick="clearText()" style="flex:0.4">清除</button>
+</div>
+
+<div class="sec">// 速度</div>
 <div class="speed-row">
   <span class="sl">slow</span>
   <input type="range" id="spd" min="1" max="3" value="1" step="1" oninput="setSpeed(this.value)">
@@ -605,23 +1269,30 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
 
 <div class="ctrl">
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
-    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">BACKGROUND</span>
+    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">背景色</span>
     <input type="color" class="cs" id="bgCol" value="#aa4818" oninput="onBgChange(this.value)">
   </div>
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
-    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">PEN COLOR</span>
+    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">画笔颜色</span>
     <input type="color" class="cs" id="penCol" value="#000000">
   </div>
 </div>
 
-<div class="sec">// terminal</div>
+<div class="sec">// 时间</div>
+<div class="ctrl" style="gap:6px">
+  <input type="time" id="timeIn" style="flex:1;background:#252428;border:1.5px solid #38343a;border-radius:10px;color:#e8e4dc;font-family:monospace;font-size:14px;padding:10px;text-align:center">
+  <button class="cbtn" onclick="setTime()" style="flex:0.5">设置</button>
+  <button class="cbtn" onclick="syncNtp()" style="flex:0.5;border-color:#28b878;color:#28b878">同步</button>
+</div>
+
+<div class="sec">// 终端</div>
 <div class="twrap" id="twrap">
   <div class="thdr">
     <span class="tttl">&#9658; clawd:~$</span>
-    <button class="tx" onclick="closeTerm()">&#x2715; exit terminal</button>
+    <button class="tx" onclick="closeTerm()">&#x2715; 退出终端</button>
   </div>
   <div class="trow">
-    <input class="tin" id="tin" type="text" placeholder="type here..."
+    <input class="tin" id="tin" type="text" placeholder="在这里输入..."
            autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
     <button class="tgo" onclick="termEnter()">&#8629;</button>
   </div>
@@ -629,8 +1300,8 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
 
 <div class="cwrap" id="cwrap">
   <div class="dacts">
-    <button class="db hi" onclick="clearAll()">&#11035; clear</button>
-    <button class="db" style="border-color:#28b878;color:#28b878" onclick="toggleCanvas()">&#10003; done</button>
+    <button class="db hi" onclick="clearAll()">&#11035; clear#11035; 清除</button>
+    <button class="db" style="border-color:#28b878;color:#28b878" onclick="toggleCanvas()">&#10003; done#10003; 完成</button>
   </div>
   <canvas id="cvs" width="240" height="240"></canvas>
 </div>
@@ -647,7 +1318,7 @@ let drawing     = false;
 let lastX = 0, lastY = 0;
 let tt;
 
-const spdLabels = ['','slow','normal','fast'];
+const spdLabels = ['','慢','正常','快'];
 
 // ── Toast ──────────────────────────────────────────────────────
 function toast(msg, ok=true) {
@@ -711,6 +1382,14 @@ async function setSpeed(v) {
 async function setView(v) {
   if (isBusy || termOpen || canvasOpen) return;
   if (v === 3) { toggleCanvas(); return; }  // canvas button in grid
+  if (v === 4) { 
+    await req('/cmd?k=t');
+    activeView = v;
+    document.querySelectorAll('.vbtn').forEach(b =>
+      b.classList.toggle('active', parseInt(b.dataset.v) === v));
+    return;
+  }
+  if (v >= 5) return;  // New features handled separately
   const keys = ['w','s','d'];
   if (!await req('/cmd?k=' + keys[v])) return;
   activeView = v;
@@ -739,7 +1418,7 @@ async function toggleBL() {
   blOn = !blOn;
   await req('/backlight?on=' + (blOn ? 1 : 0));
   const b = document.getElementById('blBtn');
-  b.textContent = blOn ? '\u2600 display on' : '\u25cb display off';
+  b.textContent = blOn ? '\u2600 屏幕开' : '\u25cb 屏幕关';
   b.classList.toggle('on', blOn);
   b.classList.toggle('dim', !blOn);
 }
@@ -765,6 +1444,110 @@ async function toggleCanvas() {
     setBusy(false);   // re-evaluate locks
     toast('canvas off');
   }
+}
+
+// ── Time ───────────────────────────────────────────────────────
+let timeOn = false;
+async function syncNtp() {
+  toast("正在同步网络时间...");
+  const resp = await req("/ntpsync");
+  toast("同步完成");
+}
+
+async function setTime() {
+  const v = document.getElementById("timeIn").value;
+  if (!v) return;
+  const [h, m] = v.split(":");
+  await req("/time?h=" + h + "&m=" + m);
+  timeOn = true;
+  const b = document.getElementById("timeBtn");
+  b.textContent = "关闭";
+  b.classList.add("on");
+  // Update active view button
+  document.querySelectorAll('.vbtn').forEach(btn => {
+    btn.classList.toggle('active', parseInt(btn.dataset.v) === 4);
+  });
+  toast("时间已设置");
+}
+async function toggleTime() {
+  await req("/timetoggle");
+  timeOn = !timeOn;
+  const b = document.getElementById("timeBtn");
+  b.textContent = timeOn ? "关闭" : "开启";
+  b.classList.toggle("on", timeOn);
+}
+
+
+async function showAngryFU() {
+  await req("/angryfu");
+  document.querySelectorAll('.vbtn').forEach(b => b.classList.remove('active'));
+  toast("暴怒模式");
+}
+
+async function showImage() {
+  await req("/image");
+  document.querySelectorAll('.vbtn').forEach(b => b.classList.remove('active'));
+  toast("图片已显示");
+}
+
+async function showTemp() {
+  const resp = await req("/temp");
+  document.querySelectorAll('.vbtn').forEach(b => b.classList.remove('active'));
+  toast("温度: " + resp + "°C");
+}
+
+async function showCountdown() {
+  const ctrl = document.getElementById('countdownCtrl');
+  ctrl.style.display = ctrl.style.display === 'none' ? 'flex' : 'none';
+}
+
+async function startCountdown() {
+  const mins = parseInt(document.getElementById('cdMin').value) || 0;
+  const secs = parseInt(document.getElementById('cdSec').value) || 0;
+  const total = mins * 60 + secs;
+  if (total <= 0) { toast("请设置时间"); return; }
+  try {
+    const resp = await req("/countdown?s=" + total);
+    document.querySelectorAll('.vbtn').forEach(b => b.classList.remove('active'));
+    document.getElementById('countdownCtrl').style.display = 'none';
+    toast("倒计时开始: " + mins + "分" + secs + "秒");
+  } catch (e) {
+    toast("设置失败");
+  }
+}
+
+async function showText() {
+  document.getElementById('txtIn').focus();
+}
+
+async function sendText() {
+  const txt = document.getElementById('txtIn').value;
+  if (!txt) return;
+  await req("/text?msg=" + encodeURIComponent(txt));
+  document.querySelectorAll('.vbtn').forEach(b => b.classList.remove('active'));
+  toast("文字已显示");
+}
+
+async function clearText() {
+  await req("/text?clear=1");
+  document.getElementById('txtIn').value = '';
+  toast("已清除");
+}
+
+async function pauseCountdown() {
+  await req("/countdown?action=pause");
+  toast("已暂停");
+}
+
+async function resumeCountdown() {
+  await req("/countdown?action=resume");
+  toast("已继续");
+}
+
+async function stopCountdown() {
+  await req("/countdown?action=stop");
+  document.getElementById('countdownActions').style.display = 'none';
+  toast("已停止");
 }
 
 // ── Terminal ────────────────────────────────────────────────────
@@ -897,8 +1680,18 @@ void routeCmd() {
   }
   const char c = server.arg("k")[0];
 
+  // Terminal mode: c = clock, q = back to eyes
   if (termMode) {
-    if (c == 'q') { termMode = false; drawCodeView(); }
+    if (c == 'q') { 
+      termMode = false; 
+      currentView = VIEW_EYES_NORMAL;
+      drawNormalEyes(); 
+    } else if (c == 'c') {
+      currentView = VIEW_TIME;
+      timeEnabled = true;
+      lastTimeUpdate = millis();
+      drawTimeView();
+    }
     server.send(200, "application/json", "{\"ok\":1}"); return;
   }
 
@@ -912,6 +1705,12 @@ void routeCmd() {
     case 'a':
       currentView = VIEW_EYES_NORMAL;
       animLogoReveal();
+      break;
+    case 't':
+      currentView = VIEW_TIME;
+      timeEnabled = true;
+      lastTimeUpdate = millis();
+      drawTimeView();
       break;
   }
 }
@@ -939,6 +1738,8 @@ void routeRedraw() {
     case VIEW_EYES_SQUISH: drawSquishEyes(); break;
     case VIEW_CODE:        drawCodeView();   break;
     case VIEW_DRAW:        tft.fillScreen(drawBgColor); break;
+    case VIEW_TIME:        drawTimeView(); break;
+    case VIEW_IMAGE:       drawImageView(); break;
   }
   server.send(200, "application/json", "{\"ok\":1}");
 }
@@ -989,6 +1790,132 @@ void routeDrawStroke() {
     start = semi + 1;
   }
   server.send(200, "application/json", "{\"ok\":1}");
+}
+
+void routeTime() {
+  if (server.hasArg("h") && server.hasArg("m")) {
+    timeH = constrain(server.arg("h").toInt(), 0, 23);
+    timeM = constrain(server.arg("m").toInt(), 0, 59);
+    timeS = 0;
+    lastTimeUpdate = millis();
+    timeEnabled = true;
+    currentView = VIEW_TIME;
+    drawTimeView();
+    server.send(200, "text/plain", "OK");
+  } else {
+    char buf[6];
+    sprintf(buf, "%02d:%02d", timeH, timeM);
+    server.send(200, "text/plain", buf);
+  }
+}
+
+void routeTimeToggle() {
+  timeEnabled = !timeEnabled;
+  if (!timeEnabled && currentView == VIEW_EYES_NORMAL) {
+    drawNormalEyes(currentEyeOffset);
+  }
+  server.send(200, "text/plain", timeEnabled ? "on" : "off");
+}
+
+
+
+
+void routeNtpSync() {
+  // Try to connect and get NTP time
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(STA_SSID, STA_PASS);
+  server.send(200, "text/plain", "syncing...");
+  
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+    delay(500);
+    server.handleClient();
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    configTime(8 * 3600, 0, "ntp.aliyun.com", "cn.pool.ntp.org", "time.windows.com");
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 5000)) {
+      timeH = timeinfo.tm_hour;
+      timeM = timeinfo.tm_min;
+      timeS = timeinfo.tm_sec;
+      timeEnabled = true;
+      ntpSynced = true;
+    }
+  }
+  
+  // Switch back to AP mode
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+}
+
+void routeAngryFU() {
+  currentView = VIEW_ANGRY_FU;
+  animAngryFU();
+  server.send(200, "text/plain", "ok");
+}
+
+void routeImage() {
+  currentView = VIEW_IMAGE;
+  drawImageView();
+  server.send(200, "text/plain", "ok");
+}
+
+void routeTemp() {
+  currentView = VIEW_TEMP;
+  currentTemp = temperatureRead();
+  drawTempView();
+  server.send(200, "text/plain", String(currentTemp, 1));
+}
+
+void routeCountdown() {
+  if (server.hasArg("s")) {
+    countdownTotal = server.arg("s").toInt();
+    countdownLeft = countdownTotal;
+    countdownActive = true;
+    lastCountdownTick = millis();
+    currentView = VIEW_COUNTDOWN;
+    drawCountdownView();
+    server.send(200, "text/plain", "started");
+  } else if (server.hasArg("action")) {
+    String action = server.arg("action");
+    if (action == "pause") {
+      countdownActive = false;
+      server.send(200, "text/plain", "paused");
+    } else if (action == "resume") {
+      countdownActive = true;
+      lastCountdownTick = millis();
+      server.send(200, "text/plain", "resumed");
+    } else if (action == "stop") {
+      countdownActive = false;
+      countdownLeft = 0;
+      currentView = VIEW_EYES_NORMAL;
+      drawNormalEyes();
+      server.send(200, "text/plain", "stopped");
+    }
+  } else {
+    char buf[20];
+    sprintf(buf, "%d/%d", countdownLeft, countdownTotal);
+    server.send(200, "text/plain", buf);
+  }
+}
+
+void routeText() {
+  if (server.hasArg("msg")) {
+    customText = server.arg("msg");
+    showCustomText = true;
+    currentView = VIEW_TEXT;
+    drawTextView();
+    server.send(200, "text/plain", "ok");
+  } else if (server.hasArg("clear")) {
+    customText = "";
+    showCustomText = false;
+    currentView = VIEW_EYES_NORMAL;
+    drawNormalEyes();
+    server.send(200, "text/plain", "cleared");
+  } else {
+    server.send(200, "text/plain", customText);
+  }
 }
 
 void routeBacklight() {
@@ -1043,9 +1970,14 @@ void setup() {
 
   // ── Logo shown once at startup ─────────────────────────────
   animLogoReveal();
+  
+  // ── Show cute eyes immediately ────────────────────────────
+  drawCuteEyes();
 
   // ── Start WiFi ─────────────────────────────────────────────
+  Serial.println("Setting WiFi AP mode...");
   WiFi.mode(WIFI_AP);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   WiFi.softAP(AP_SSID, AP_PASS);
 
   // ── WiFi info screen (stays until first web request) ───────
@@ -1071,6 +2003,15 @@ void setup() {
   server.on("/canvas",      HTTP_GET, routeCanvas);
   server.on("/draw/clear",  HTTP_GET, routeDrawClear);
   server.on("/draw/stroke", HTTP_GET, routeDrawStroke);
+  server.on("/time", HTTP_GET, routeTime);
+  server.on("/timetoggle", HTTP_GET, routeTimeToggle);
+  server.on("/temp", HTTP_GET, routeTemp);
+  server.on("/countdown", HTTP_GET, routeCountdown);
+  server.on("/text", HTTP_GET, routeText);
+  server.on("/angryfu", HTTP_GET, routeAngryFU);
+  server.on("/image", HTTP_GET, routeImage);
+  server.on("/ntpsync", HTTP_GET, routeNtpSync);
+  
   server.on("/backlight",   HTTP_GET, routeBacklight);
   server.on("/state",       HTTP_GET, routeState);
   server.onNotFound(routeNotFound);
@@ -1084,4 +2025,162 @@ void setup() {
 //  LOOP
 // ═════════════════════════════════════════════════════════════
 
-void loop() { server.handleClient(); }
+// ═════════════════════════════════════════════════════════════
+//  TIME DISPLAY
+// ═════════════════════════════════════════════════════════════
+
+void drawTime() {
+  if (!timeEnabled) return;
+  // Update time based on millis
+  unsigned long now = millis();
+  if (now - lastTimeUpdate >= 1000) {
+    lastTimeUpdate = now;
+    timeS++;
+    if (timeS >= 60) { timeS = 0; timeM++; }
+    if (timeM >= 60) { timeM = 0; timeH++; }
+    if (timeH >= 24) { timeH = 0; }
+  }
+  // Draw time at top center
+  char buf[6];
+  sprintf(buf, "%02d:%02d", timeH, timeM);
+  tft.setTextSize(2);
+  tft.setTextColor(C_WHITE, animBgColor);
+  tft.setCursor(DISP_W / 2 - 30, 8);
+  tft.print(buf);
+}
+
+// ═════════════════════════════════════════════════════════════
+//  AUTO ANIMATION
+// ═════════════════════════════════════════════════════════════
+
+void autoAnimate() {
+  if (busy || currentView != VIEW_EYES_NORMAL) return;
+  unsigned long now = millis();
+  
+  // Draw full face first if not drawn
+  static bool faceDrawn = false;
+  static uint8_t currentExpression = 0;  // 0=cute, 1=happy, 2=sad, etc.
+  
+  if (!faceDrawn) {
+    // Random expression
+    currentExpression = random(5);
+    switch (currentExpression) {
+      case 0: drawCuteEyes(); break;
+      case 1: drawHappyFace(); break;
+      case 2: drawSadFace(); break;
+      case 3: drawSurprisedFace(); break;
+      case 4: drawNormalFace(); break;
+    }
+    faceDrawn = true;
+  }
+  
+  // Smooth blink animation (for cute eyes only)
+  static unsigned long lastAnim = 0;
+  static uint8_t animStep = 0;
+  if (currentExpression == 0 && now - lastAnim > 150) {
+    lastAnim = now;
+    animStep = (animStep + 1) % 12;
+    switch (animStep) {
+      case 0: drawCuteEyesAnimated(0); break;
+      case 1: drawCuteEyesAnimated(0); break;
+      case 2: drawCuteEyesAnimated(1); break;
+      case 3: drawCuteEyesAnimated(2); break;
+      case 4: drawCuteEyesAnimated(1); break;
+      case 5: drawCuteEyesAnimated(0); break;
+      case 6: drawCuteEyesAnimated(0); break;
+      case 7: drawCuteEyesAnimated(0); break;
+      case 8: drawCuteEyesAnimated(0); break;
+      case 9: drawCuteEyesAnimated(0); break;
+      case 10: drawCuteEyesAnimated(0); break;
+      case 11: drawCuteEyesAnimated(0); break;
+    }
+  }
+  
+  // Change expression every 5-8 seconds
+  static unsigned long lastExpressionChange = 0;
+  if (now - lastExpressionChange > 5000 + random(3000)) {
+    lastExpressionChange = now;
+    faceDrawn = false;  // redraw new expression
+    animStep = 0;
+  }
+}
+
+
+void loop() {
+  server.handleClient();
+  autoAnimate();
+  unsigned long now = millis();
+  
+  // Sync NTP time every 30 seconds when in STA mode
+  static unsigned long lastNtpSync = 0;
+  static bool tryingNtp = false;
+  
+  // Try NTP sync periodically
+  if (!ntpSynced && now - lastNtpSync >= 10000) {
+    lastNtpSync = now;
+    // Temporarily switch to STA to try NTP
+    if (!tryingNtp) {
+      tryingNtp = true;
+      WiFi.mode(WIFI_AP_STA);
+      WiFi.begin(STA_SSID, STA_PASS);
+      Serial.print("Retrying NTP...");
+    }
+  }
+  
+  if (tryingNtp && WiFi.status() == WL_CONNECTED) {
+    configTime(8 * 3600, 0, "ntp.aliyun.com", "cn.pool.ntp.org");
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 3000)) {
+      timeH = timeinfo.tm_hour;
+      timeM = timeinfo.tm_min;
+      timeS = timeinfo.tm_sec;
+      timeEnabled = true;
+      ntpSynced = true;
+      tryingNtp = false;
+      WiFi.mode(WIFI_AP);
+      WiFi.softAP(AP_SSID, AP_PASS);
+      Serial.printf("NTP synced: %02d:%02d:%02d\n", timeH, timeM, timeS);
+    }
+  }
+  
+  // Update time display every second
+  if (timeEnabled && currentView == VIEW_TIME) {
+    if (now - lastTimeUpdate >= 1000) {
+      lastTimeUpdate = now;
+      timeS++;
+      if (timeS >= 60) { timeS = 0; timeM++; }
+      if (timeM >= 60) { timeM = 0; timeH++; }
+      if (timeH >= 24) { timeH = 0; }
+      drawTimeView();
+    }
+  }
+  
+  // Update countdown
+  if (countdownActive && currentView == VIEW_COUNTDOWN) {
+    if (now - lastCountdownTick >= 1000) {
+      lastCountdownTick = now;
+      if (countdownLeft > 0) {
+        countdownLeft--;
+        drawCountdownView();
+        if (countdownLeft == 0) {
+          countdownActive = false;
+          // Flash screen when done
+          for (int i = 0; i < 3; i++) {
+            tft.fillScreen(C_ORANGE);
+            delay(200);
+            tft.fillScreen(C_BLACK);
+            delay(200);
+          }
+          drawCountdownView();
+        }
+      }
+    }
+  }
+  
+  // Update temperature every 5 seconds
+  if (currentView == VIEW_TEMP && now - lastTempRead >= 5000) {
+    lastTempRead = now;
+    currentTemp = temperatureRead();
+    drawTempView();
+  }
+}
